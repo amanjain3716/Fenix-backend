@@ -2711,7 +2711,7 @@ const AI_PROVIDERS = [
   {
     name: "groq",
     envKey: "GROQ_API_KEY",
-    model: process.env.GROQ_MODEL || "openai/gpt-oss-120b",
+    model: process.env.GROQ_MODEL || "llama-3.1-8b-instant",
     call: async (systemPrompt, conversationMessages, apiKey, model, signal) => {
       const r = await fetch("https://api.groq.com/openai/v1/chat/completions", {
         method: "POST",
