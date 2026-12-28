@@ -1151,7 +1151,18 @@ app.post("/request-withdrawal", verifyAuth, async (req, res) => {
     };
     if (wdType === "money") wData.methodDetails = { accountInfo: cleanAccountInfo };
 
-    const pushRef = await db.ref("withdrawals").push(wData);
+    let pushRef;
+    try {
+      pushRef = await db.ref("withdrawals").push(wData);
+    } catch (writeErr) {
+      // If request logging fails after the wallet debit, restore the exact
+      // deducted amount so the user is never charged for a missing request.
+      await uRef.transaction((u) => {
+        if (u) u.winningCash = (Number(u.winningCash) || 0) + totalDeduction;
+        return u;
+      });
+      throw writeErr;
+    }
 
     if (wantsFast) {
       await db.ref(`users/${uid}/notifications`).push({
@@ -1169,6 +1180,69 @@ app.post("/request-withdrawal", verifyAuth, async (req, res) => {
   } catch (err) {
     console.log("❌ Request withdrawal error:", err.message);
     return res.status(500).json({ error: "Something went wrong" });
+  }
+});
+
+// ================= DEPOSIT REQUEST CREATION (secure) =================
+// Browser SDK creates the ZapUPI payment URL; this endpoint registers the
+// resulting order server-side so users never need direct write access to /orders.
+app.post("/register-zap-order", verifyAuth, async (req, res) => {
+  try {
+    const uid = req.uid;
+    const orderId = String(req.body?.orderId || "").trim();
+    const amount = Number(req.body?.amount);
+    if (!/^[A-Za-z0-9_-]{5,100}$/.test(orderId)) return res.status(400).json({ error: "Invalid order ID" });
+    if (!Number.isFinite(amount) || amount <= 0 || amount > 50000) return res.status(400).json({ error: "Invalid order amount" });
+    const settingsSnap = await db.ref("settings/payment").get();
+    const paymentSettings = settingsSnap.val() || {};
+    if (paymentSettings.gateway_enabled !== true || !paymentSettings.zap_key) return res.status(403).json({ error: "Auto payment gateway is disabled" });
+    const orderRef = db.ref(`orders/${orderId}`);
+    const result = await orderRef.transaction((current) => {
+      if (current) return;
+      return { userId: uid, amount, status: "pending", paymentMethod: "ZapUPI Auto", timestamp: Date.now() };
+    });
+    if (!result.committed) {
+      const existing = result.snapshot.val() || {};
+      if (existing.userId !== uid || Number(existing.amount) !== amount) return res.status(409).json({ error: "Order ID already exists" });
+    }
+    return res.json({ success: true, orderId });
+  } catch (err) {
+    console.error("Register ZapUPI order error:", err.message);
+    return res.status(500).json({ error: "Could not register payment order" });
+  }
+});
+
+// Manual UPI requests are written by Admin SDK; clients cannot forge deposit records.
+app.post("/request-manual-deposit", verifyAuth, async (req, res) => {
+  try {
+    const uid = req.uid;
+    const amount = Number(req.body?.amount);
+    const utr = String(req.body?.utr || "").trim();
+    if (!Number.isFinite(amount) || amount <= 0 || amount > 50000) return res.status(400).json({ error: "Invalid deposit amount" });
+    if (!/^[A-Za-z0-9-]{6,40}$/.test(utr)) return res.status(400).json({ error: "Enter a valid UTR/reference number" });
+    const settingsSnap = await db.ref("settings").get();
+    const settings = settingsSnap.val() || {};
+    const paymentSettings = settings.payment || {};
+    const isVip = (userSnapValue) => userSnapValue?.vipActive === true && Number(userSnapValue?.vipExpiresAt || 0) > Date.now();
+    const userSnap = await db.ref(`users/${uid}`).get();
+    if (!userSnap.exists()) return res.status(404).json({ error: "User profile not found" });
+    const user = userSnap.val() || {};
+    const baseMinDeposit = Math.max(1, Number(paymentSettings.min_deposit) || 10);
+    const minDeposit = isVip(user) ? Math.max(1, Math.round(baseMinDeposit * 0.8)) : baseMinDeposit;
+    const maxDeposit = Math.min(50000, Number(paymentSettings.max_deposit) || 50000);
+    if (amount < minDeposit || amount > maxDeposit) return res.status(400).json({ error: `Deposit must be between ${minDeposit} and ${maxDeposit}` });
+    const existingSnap = await db.ref("deposits").orderByChild("utr").equalTo(utr).get();
+    if (existingSnap.exists()) return res.status(409).json({ error: "This UTR has already been submitted" });
+    const depositRef = db.ref("deposits").push();
+    await depositRef.set({
+      userId: uid, userName: user.displayName || user.gameIgn || "Player",
+      userEmail: user.email || "", amount, utr, status: "pending",
+      paymentMethod: "Manual UPI", timestamp: admin.database.ServerValue.TIMESTAMP
+    });
+    return res.json({ success: true, depositId: depositRef.key });
+  } catch (err) {
+    console.error("Manual deposit request error:", err.message);
+    return res.status(500).json({ error: "Could not submit deposit request" });
   }
 });
 
@@ -1226,9 +1300,12 @@ app.post("/credit-deposit", verifyAuth, async (req, res) => {
       return res.status(400).json({ error: "Payment not verified yet" });
     }
     const amount = Number(verification.amount || 0);
-    if (!(amount > 0)) {
-      return res.status(400).json({ error: "Invalid verified amount" });
+    const expectedAmount = Number(order.amount || 0);
+    if (!(amount > 0) || !(expectedAmount > 0) || Math.abs(amount - expectedAmount) > 0.01) {
+      return res.status(400).json({ error: "Verified payment amount does not match this order" });
     }
+    const creditUserSnap = await db.ref(`users/${uid}`).get();
+    if (!creditUserSnap.exists()) return res.status(404).json({ error: "User profile not found" });
 
     // NAYA: Deposit tax -- admin ne Settings me jo % set kiya hai wahi
     // yahan kaat ke credit hota hai (jaise ₹100 deposit pe 2% tax → ₹98
@@ -2711,7 +2788,7 @@ const AI_PROVIDERS = [
   {
     name: "groq",
     envKey: "GROQ_API_KEY",
-    model: process.env.GROQ_MODEL || "llama-3.1-8b-instant",
+    model: process.env.GROQ_MODEL || "openai/gpt-oss-120b",
     call: async (systemPrompt, conversationMessages, apiKey, model, signal) => {
       const r = await fetch("https://api.groq.com/openai/v1/chat/completions", {
         method: "POST",
