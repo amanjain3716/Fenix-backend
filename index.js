@@ -542,6 +542,8 @@ app.post("/ensure-profile", verifyAuth, async (req, res) => {
         uid,
         displayName: cleanName,
         gameIgn: cleanName,
+        ffUid: null,
+        ffName: null,
         email,
         deviceId: deviceId || null,
         balance: 0,
@@ -643,6 +645,26 @@ app.post("/ensure-profile", verifyAuth, async (req, res) => {
   } catch (err) {
     console.log("❌ Ensure profile error:", err.message);
     return res.status(500).json({ error: "Something went wrong" });
+  }
+});
+
+// ================= UPDATE USER GAME PROFILE (secure) =================
+// User can update only their own Free Fire identity; Admin SDK writes the
+// validated fields so database rules do not need to expose the whole profile.
+app.post("/update-game-profile", verifyAuth, async (req, res) => {
+  try {
+    const ffUid = typeof req.body?.ffUid === "string" ? req.body.ffUid.trim().replace(/\s+/g, "") : "";
+    const ffName = typeof req.body?.ffName === "string" ? req.body.ffName.trim() : "";
+    if (!/^\d{4,25}$/.test(ffUid)) return res.status(400).json({ error: "Free Fire UID must be 4-25 digits" });
+    if (ffName.length < 2 || ffName.length > 25) return res.status(400).json({ error: "Free Fire name must be 2-25 characters" });
+    const userRef = db.ref(`users/${req.uid}`);
+    const snap = await userRef.get();
+    if (!snap.exists() || !snap.child("createdAt").exists()) return res.status(404).json({ error: "User profile not found" });
+    await userRef.update({ ffUid, ffName, gameIgn: ffName, gameProfileUpdatedAt: Date.now() });
+    return res.json({ success: true, ffUid, ffName });
+  } catch (err) {
+    console.log("❌ Update game profile error:", err.message);
+    return res.status(500).json({ error: "Could not save Free Fire details" });
   }
 });
 
@@ -815,8 +837,15 @@ app.post("/join-tournament", verifyAuth, async (req, res) => {
       return res.status(400).json({ error: "teamDetails must match selected slots" });
     }
     const joinMode = mode === "add" ? "add" : "join";
+    const joiningUserSnap = await db.ref(`users/${uid}`).get();
+    const joiningUser = joiningUserSnap.val() || {};
+    const resolvedTeamDetails = teamDetails.map((td, i) => ({
+      ...td,
+      gameName: (typeof td.gameName === "string" && td.gameName.trim()) ? td.gameName.trim() : (i === 0 ? (joiningUser.ffName || "") : ""),
+      gameUid: (typeof td.gameUid === "string" && td.gameUid.trim()) ? td.gameUid.trim().replace(/\s+/g, "") : (i === 0 ? String(joiningUser.ffUid || "") : "")
+    }));
 
-    for (const td of teamDetails) {
+    for (const td of resolvedTeamDetails) {
       const name = typeof td.gameName === "string" ? td.gameName.trim() : "";
       const gUid = typeof td.gameUid === "string" ? td.gameUid.replace(/\s+/g, "") : "";
       if (!name || name.length < 3 || name.length > 25) {
@@ -826,7 +855,7 @@ app.post("/join-tournament", verifyAuth, async (req, res) => {
         return res.status(400).json({ error: "Player UID must be a valid number" });
       }
     }
-    const cleanTeamDetails = teamDetails.map((td) => ({
+    const cleanTeamDetails = resolvedTeamDetails.map((td) => ({
       gameName: String(td.gameName).trim(),
       gameUid: String(td.gameUid || "").replace(/\s+/g, "")
     }));
@@ -884,6 +913,8 @@ app.post("/join-tournament", verifyAuth, async (req, res) => {
         if (mergedSlots.length > maxTeamSize) { slotFail = "team_full"; return; }
         players[uid] = {
           ...existing,
+          ffUid: joiningUser.ffUid || existing.ffUid || cleanTeamDetails[0].gameUid || null,
+          ffName: joiningUser.ffName || existing.ffName || cleanTeamDetails[0].gameName || null,
           teamDetails: [...(existing.teamDetails || []), ...cleanTeamDetails],
           slots: mergedSlots,
           lastEntryAddedAt: Date.now()
@@ -896,7 +927,10 @@ app.post("/join-tournament", verifyAuth, async (req, res) => {
           gameUid: cleanTeamDetails[0].gameUid,
           playerName: cleanTeamDetails[0].gameName,
           playerUid: cleanTeamDetails[0].gameUid,
-          userName: null,
+          userName: joiningUser.displayName || null,
+          userEmail: joiningUser.email || null,
+          ffUid: joiningUser.ffUid || cleanTeamDetails[0].gameUid || null,
+          ffName: joiningUser.ffName || cleanTeamDetails[0].gameName || null,
           userId: uid,
           matchId: tournamentId,
           teamMode: tModeEnum,
