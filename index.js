@@ -21,7 +21,7 @@ const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
 
 admin.initializeApp({
   credential: admin.credential.cert(serviceAccount),
-  databaseURL: "https://doubleesport-1698e-default-rtdb.firebaseio.com",
+  databaseURL: "https://new-project-f17be-default-rtdb.firebaseio.com",
 });
 
 const db = admin.database();
@@ -542,8 +542,6 @@ app.post("/ensure-profile", verifyAuth, async (req, res) => {
         uid,
         displayName: cleanName,
         gameIgn: cleanName,
-        ffUid: null,
-        ffName: null,
         email,
         deviceId: deviceId || null,
         balance: 0,
@@ -645,26 +643,6 @@ app.post("/ensure-profile", verifyAuth, async (req, res) => {
   } catch (err) {
     console.log("❌ Ensure profile error:", err.message);
     return res.status(500).json({ error: "Something went wrong" });
-  }
-});
-
-// ================= UPDATE USER GAME PROFILE (secure) =================
-// User can update only their own Free Fire identity; Admin SDK writes the
-// validated fields so database rules do not need to expose the whole profile.
-app.post("/update-game-profile", verifyAuth, async (req, res) => {
-  try {
-    const ffUid = typeof req.body?.ffUid === "string" ? req.body.ffUid.trim().replace(/\s+/g, "") : "";
-    const ffName = typeof req.body?.ffName === "string" ? req.body.ffName.trim() : "";
-    if (!/^\d{4,25}$/.test(ffUid)) return res.status(400).json({ error: "Free Fire UID must be 4-25 digits" });
-    if (ffName.length < 2 || ffName.length > 25) return res.status(400).json({ error: "Free Fire name must be 2-25 characters" });
-    const userRef = db.ref(`users/${req.uid}`);
-    const snap = await userRef.get();
-    if (!snap.exists() || !snap.child("createdAt").exists()) return res.status(404).json({ error: "User profile not found" });
-    await userRef.update({ ffUid, ffName, gameIgn: ffName, gameProfileUpdatedAt: Date.now() });
-    return res.json({ success: true, ffUid, ffName });
-  } catch (err) {
-    console.log("❌ Update game profile error:", err.message);
-    return res.status(500).json({ error: "Could not save Free Fire details" });
   }
 });
 
@@ -837,15 +815,8 @@ app.post("/join-tournament", verifyAuth, async (req, res) => {
       return res.status(400).json({ error: "teamDetails must match selected slots" });
     }
     const joinMode = mode === "add" ? "add" : "join";
-    const joiningUserSnap = await db.ref(`users/${uid}`).get();
-    const joiningUser = joiningUserSnap.val() || {};
-    const resolvedTeamDetails = teamDetails.map((td, i) => ({
-      ...td,
-      gameName: (typeof td.gameName === "string" && td.gameName.trim()) ? td.gameName.trim() : (i === 0 ? (joiningUser.ffName || "") : ""),
-      gameUid: (typeof td.gameUid === "string" && td.gameUid.trim()) ? td.gameUid.trim().replace(/\s+/g, "") : (i === 0 ? String(joiningUser.ffUid || "") : "")
-    }));
 
-    for (const td of resolvedTeamDetails) {
+    for (const td of teamDetails) {
       const name = typeof td.gameName === "string" ? td.gameName.trim() : "";
       const gUid = typeof td.gameUid === "string" ? td.gameUid.replace(/\s+/g, "") : "";
       if (!name || name.length < 3 || name.length > 25) {
@@ -855,7 +826,7 @@ app.post("/join-tournament", verifyAuth, async (req, res) => {
         return res.status(400).json({ error: "Player UID must be a valid number" });
       }
     }
-    const cleanTeamDetails = resolvedTeamDetails.map((td) => ({
+    const cleanTeamDetails = teamDetails.map((td) => ({
       gameName: String(td.gameName).trim(),
       gameUid: String(td.gameUid || "").replace(/\s+/g, "")
     }));
@@ -913,8 +884,6 @@ app.post("/join-tournament", verifyAuth, async (req, res) => {
         if (mergedSlots.length > maxTeamSize) { slotFail = "team_full"; return; }
         players[uid] = {
           ...existing,
-          ffUid: joiningUser.ffUid || existing.ffUid || cleanTeamDetails[0].gameUid || null,
-          ffName: joiningUser.ffName || existing.ffName || cleanTeamDetails[0].gameName || null,
           teamDetails: [...(existing.teamDetails || []), ...cleanTeamDetails],
           slots: mergedSlots,
           lastEntryAddedAt: Date.now()
@@ -927,10 +896,7 @@ app.post("/join-tournament", verifyAuth, async (req, res) => {
           gameUid: cleanTeamDetails[0].gameUid,
           playerName: cleanTeamDetails[0].gameName,
           playerUid: cleanTeamDetails[0].gameUid,
-          userName: joiningUser.displayName || null,
-          userEmail: joiningUser.email || null,
-          ffUid: joiningUser.ffUid || cleanTeamDetails[0].gameUid || null,
-          ffName: joiningUser.ffName || cleanTeamDetails[0].gameName || null,
+          userName: null,
           userId: uid,
           matchId: tournamentId,
           teamMode: tModeEnum,
@@ -1185,18 +1151,7 @@ app.post("/request-withdrawal", verifyAuth, async (req, res) => {
     };
     if (wdType === "money") wData.methodDetails = { accountInfo: cleanAccountInfo };
 
-    let pushRef;
-    try {
-      pushRef = await db.ref("withdrawals").push(wData);
-    } catch (writeErr) {
-      // If request logging fails after the wallet debit, restore the exact
-      // deducted amount so the user is never charged for a missing request.
-      await uRef.transaction((u) => {
-        if (u) u.winningCash = (Number(u.winningCash) || 0) + totalDeduction;
-        return u;
-      });
-      throw writeErr;
-    }
+    const pushRef = await db.ref("withdrawals").push(wData);
 
     if (wantsFast) {
       await db.ref(`users/${uid}/notifications`).push({
@@ -1214,69 +1169,6 @@ app.post("/request-withdrawal", verifyAuth, async (req, res) => {
   } catch (err) {
     console.log("❌ Request withdrawal error:", err.message);
     return res.status(500).json({ error: "Something went wrong" });
-  }
-});
-
-// ================= DEPOSIT REQUEST CREATION (secure) =================
-// Browser SDK creates the ZapUPI payment URL; this endpoint registers the
-// resulting order server-side so users never need direct write access to /orders.
-app.post("/register-zap-order", verifyAuth, async (req, res) => {
-  try {
-    const uid = req.uid;
-    const orderId = String(req.body?.orderId || "").trim();
-    const amount = Number(req.body?.amount);
-    if (!/^[A-Za-z0-9_-]{5,100}$/.test(orderId)) return res.status(400).json({ error: "Invalid order ID" });
-    if (!Number.isFinite(amount) || amount <= 0 || amount > 50000) return res.status(400).json({ error: "Invalid order amount" });
-    const settingsSnap = await db.ref("settings/payment").get();
-    const paymentSettings = settingsSnap.val() || {};
-    if (paymentSettings.gateway_enabled !== true || !paymentSettings.zap_key) return res.status(403).json({ error: "Auto payment gateway is disabled" });
-    const orderRef = db.ref(`orders/${orderId}`);
-    const result = await orderRef.transaction((current) => {
-      if (current) return;
-      return { userId: uid, amount, status: "pending", paymentMethod: "ZapUPI Auto", timestamp: Date.now() };
-    });
-    if (!result.committed) {
-      const existing = result.snapshot.val() || {};
-      if (existing.userId !== uid || Number(existing.amount) !== amount) return res.status(409).json({ error: "Order ID already exists" });
-    }
-    return res.json({ success: true, orderId });
-  } catch (err) {
-    console.error("Register ZapUPI order error:", err.message);
-    return res.status(500).json({ error: "Could not register payment order" });
-  }
-});
-
-// Manual UPI requests are written by Admin SDK; clients cannot forge deposit records.
-app.post("/request-manual-deposit", verifyAuth, async (req, res) => {
-  try {
-    const uid = req.uid;
-    const amount = Number(req.body?.amount);
-    const utr = String(req.body?.utr || "").trim();
-    if (!Number.isFinite(amount) || amount <= 0 || amount > 50000) return res.status(400).json({ error: "Invalid deposit amount" });
-    if (!/^[A-Za-z0-9-]{6,40}$/.test(utr)) return res.status(400).json({ error: "Enter a valid UTR/reference number" });
-    const settingsSnap = await db.ref("settings").get();
-    const settings = settingsSnap.val() || {};
-    const paymentSettings = settings.payment || {};
-    const isVip = (userSnapValue) => userSnapValue?.vipActive === true && Number(userSnapValue?.vipExpiresAt || 0) > Date.now();
-    const userSnap = await db.ref(`users/${uid}`).get();
-    if (!userSnap.exists()) return res.status(404).json({ error: "User profile not found" });
-    const user = userSnap.val() || {};
-    const baseMinDeposit = Math.max(1, Number(paymentSettings.min_deposit) || 10);
-    const minDeposit = isVip(user) ? Math.max(1, Math.round(baseMinDeposit * 0.8)) : baseMinDeposit;
-    const maxDeposit = Math.min(50000, Number(paymentSettings.max_deposit) || 50000);
-    if (amount < minDeposit || amount > maxDeposit) return res.status(400).json({ error: `Deposit must be between ${minDeposit} and ${maxDeposit}` });
-    const existingSnap = await db.ref("deposits").orderByChild("utr").equalTo(utr).get();
-    if (existingSnap.exists()) return res.status(409).json({ error: "This UTR has already been submitted" });
-    const depositRef = db.ref("deposits").push();
-    await depositRef.set({
-      userId: uid, userName: user.displayName || user.gameIgn || "Player",
-      userEmail: user.email || "", amount, utr, status: "pending",
-      paymentMethod: "Manual UPI", timestamp: admin.database.ServerValue.TIMESTAMP
-    });
-    return res.json({ success: true, depositId: depositRef.key });
-  } catch (err) {
-    console.error("Manual deposit request error:", err.message);
-    return res.status(500).json({ error: "Could not submit deposit request" });
   }
 });
 
@@ -1334,12 +1226,9 @@ app.post("/credit-deposit", verifyAuth, async (req, res) => {
       return res.status(400).json({ error: "Payment not verified yet" });
     }
     const amount = Number(verification.amount || 0);
-    const expectedAmount = Number(order.amount || 0);
-    if (!(amount > 0) || !(expectedAmount > 0) || Math.abs(amount - expectedAmount) > 0.01) {
-      return res.status(400).json({ error: "Verified payment amount does not match this order" });
+    if (!(amount > 0)) {
+      return res.status(400).json({ error: "Invalid verified amount" });
     }
-    const creditUserSnap = await db.ref(`users/${uid}`).get();
-    if (!creditUserSnap.exists()) return res.status(404).json({ error: "User profile not found" });
 
     // NAYA: Deposit tax -- admin ne Settings me jo % set kiya hai wahi
     // yahan kaat ke credit hota hai (jaise ₹100 deposit pe 2% tax → ₹98
@@ -2789,7 +2678,7 @@ const AI_PROVIDERS = [
   {
     name: "gemini",
     envKey: "GEMINI_API_KEY",
-    model: process.env.GEMINI_MODEL || "gemini-2.5-flash",
+    model: process.env.GEMINI_MODEL || "gemini-3.6-flash",
     call: async (systemPrompt, conversationMessages, apiKey, model, signal) => {
       // Gemini format alag hai: "assistant" role yahan "model" kehlata hai,
       // aur system prompt "contents" array me nahi, alag "system_instruction"
@@ -2901,7 +2790,7 @@ AI_PROVIDERS.forEach((p) => (AI_LOAD[p.name] = 0));
 let AI_ACTIVE_REQUESTS = 0; // total concurrent "/ask-ai" requests being served right now
 
 const AI_RACE_THRESHOLD = Number(process.env.AI_RACE_THRESHOLD || 6); // below this concurrency, race ALL providers; at/above it, load-balance to the least-busy ONE
-const AI_CALL_TIMEOUT_MS = Number(process.env.AI_CALL_TIMEOUT_MS || 25000); // hard cap per provider attempt so a slow provider never stalls the whole reply
+const AI_CALL_TIMEOUT_MS = Number(process.env.AI_CALL_TIMEOUT_MS || 12000); // hard cap per provider attempt so a slow provider never stalls the whole reply
 
 function configuredProviders() {
   return AI_PROVIDERS.filter((p) => !!process.env[p.envKey]);
@@ -3133,7 +3022,7 @@ const VISION_PROVIDERS = [
     name: "gemini",
     envKey: "GEMINI_VISION_API_KEY",
     fallbackEnvKey: "GEMINI_API_KEY",
-    getModel: () => process.env.GEMINI_VISION_MODEL || process.env.GEMINI_MODEL || "gemini-2.5-flash",
+    getModel: () => process.env.GEMINI_VISION_MODEL || process.env.GEMINI_MODEL || "gemini-3.6-flash",
     retries: 2, // 503 "high demand" jaisi temporary spikes ke liye
     call: async (prompt, imageParts, apiKey, model) => {
       const r = await fetch(
@@ -3168,7 +3057,7 @@ const VISION_PROVIDERS = [
     // fallback yahi try karte hain.
     name: "groq",
     envKey: "GROQ_API_KEY",
-    getModel: () => process.env.GROQ_VISION_MODEL || "llama-3.3-70b-versatile",
+    getModel: () => process.env.GROQ_VISION_MODEL || "qwen/qwen3.6-27b",
     retries: 1,
     call: async (prompt, imageDataUrls, apiKey, model) => {
       const content = [{ type: "text", text: prompt }, ...imageDataUrls.map((u) => ({ type: "image_url", image_url: { url: u } }))];
@@ -4217,7 +4106,7 @@ app.post("/ask-ai", verifyAuth, async (req, res) => {
 
     // 3) Build the shared system prompt (used for whichever AI provider ends up answering)
     const systemPrompt =
-      "You are a friendly in-app support assistant for a gaming/contest app called Fenix. " +
+      "You are a friendly in-app support assistant for a gaming/contest app called ClashX. " +
       "The user's display name is '" + userName + "'. " +
       "You have two knowledge sources: (A) the APP OVERVIEW below, which describes what each " +
       "section of the app does in general terms, and (B) the FAQ LIST below, set up by the app " +
@@ -5059,7 +4948,7 @@ app.post("/ai-parse-match", verifyAuth, async (req, res) => {
     const systemPrompt =
       "You are a helper that converts a short admin instruction (in English, Hindi, or " +
       "Hinglish, possibly with typos) into a structured JSON object describing an esports " +
-      "match, for a gaming tournament app called Fenix.\n\n" +
+      "match, for a gaming tournament app called ClashX.\n\n" +
       "The current server date/time (India, IST) is: " + nowIST + ". Resolve any relative " +
       "time the admin gives (e.g. 'today 8pm', 'tomorrow evening', 'kal raat 9 baje') against " +
       "this. Always output startTime as a full ISO 8601 datetime string WITH the +05:30 IST " +
@@ -5284,7 +5173,7 @@ app.post("/ai-admin-parse", verifyAuth, async (req, res) => {
     const nowIST = new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata" });
 
     const systemPrompt =
-      "You are an admin-panel assistant for a gaming/contest app called Fenix. An admin will " +
+      "You are an admin-panel assistant for a gaming/contest app called ClashX. An admin will " +
       "give you a short instruction (English, Hindi, or Hinglish, possibly with typos). Your " +
       "job is ONLY to figure out which ONE action they want and extract its parameters -- you " +
       "NEVER perform the action yourself, you just describe it for a human to confirm.\n\n" +
