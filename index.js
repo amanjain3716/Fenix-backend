@@ -21,7 +21,7 @@ const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
 
 admin.initializeApp({
   credential: admin.credential.cert(serviceAccount),
-  databaseURL: "https://new-project-f17be-default-rtdb.firebaseio.com",
+  databaseURL: "https://doubleesport-1698e-default-rtdb.firebaseio.com",
 });
 
 const db = admin.database();
