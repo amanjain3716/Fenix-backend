@@ -998,12 +998,32 @@ app.post("/join-tournament", verifyAuth, async (req, res) => {
       return res.status(400).json({ error: insufficientFunds ? "Insufficient Wallet Balance" : "Wallet update failed, try again" });
     }
 
-    const updatedUser = wTx.snapshot.val() || {};
+    // Save the joining player's own Free Fire identity to their user profile.
+    // This runs only after slot booking and wallet deduction both succeed.
+    const primaryGameDetails = cleanTeamDetails[0] || {};
+    const savedFFName = String(primaryGameDetails.gameName || "").trim();
+    const savedFFUid = String(primaryGameDetails.gameUid || "").replace(/\\s+/g, "");
+    if (savedFFName.length >= 3 && savedFFName.length <= 25 && /^\\d{4,25}$/.test(savedFFUid)) {
+      await uRef.update({
+        ffName: savedFFName,
+        ffUid: savedFFUid,
+        gameIgn: savedFFName,
+        gameProfileUpdatedAt: Date.now()
+      });
+    }
+
+    const updatedUserSnap = await uRef.get();
+    const updatedUser = updatedUserSnap.val() || {};
     const walletSnapshot = {
       balance: Number(updatedUser.balance) || 0,
       winningCash: Number(updatedUser.winningCash) || 0,
       bonusCash: Number(updatedUser.bonusCash) || 0,
       xp: Number(updatedUser.xp) || 0
+    };
+    const savedGameProfile = {
+      ffName: updatedUser.ffName || savedFFName,
+      ffUid: updatedUser.ffUid || savedFFUid,
+      gameIgn: updatedUser.gameIgn || savedFFName
     };
 
     if (wasFreshJoin) {
@@ -1045,7 +1065,7 @@ app.post("/join-tournament", verifyAuth, async (req, res) => {
     }
 
     console.log(`✅ Tournament ${wasFreshJoin ? "join" : "add-entry"}: uid=${uid}, tournamentId=${tournamentId}, slots=${cleanSlots.join(",")}, fee=${totalFee}`);
-    return res.json({ success: true, totalFee, slots: cleanSlots, joined: wasFreshJoin, wallet: walletSnapshot });
+    return res.json({ success: true, totalFee, slots: cleanSlots, joined: wasFreshJoin, wallet: walletSnapshot, gameProfile: savedGameProfile });
 
   } catch (err) {
     console.log("❌ Join tournament error:", err.message);
